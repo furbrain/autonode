@@ -1,14 +1,20 @@
 import asyncio
 import signal
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Union, Callable
 from inspect import getmembers, ismethod
+from pathlib import Path
+import os
 
 import rclpy.node
+from rclpy.action import ActionServer
 from rclpy.callback_groups import CallbackGroup
 from rclpy.node import SetParametersResult, ParameterDescriptor
 from rclpy.qos import QoSProfile, qos_profile_services_default
-from rclpy.qos_event import SubscriptionEventCallbacks
+try:
+    from rclpy.event_handler import SubscriptionEventCallbacks
+except ImportError:
+    from rclpy.qos_event import SubscriptionEventCallbacks
 from rclpy.qos_overriding_options import QoSOverridingOptions
 
 
@@ -21,12 +27,29 @@ class Parameter:
 class DynamicParameter(Parameter):
     ...
 
+def get_ros_home() -> Path:
+    if "ROS_HOME" in os.environ:
+        ros_home = Path(os.environ.get("ROS_HOME"))
+    else:
+        ros_home = Path(os.environ.get("HOME")) / ".ros"
+    return ros_home
+
+def get_url_from_str(url: str) -> Path:
+    if url.startswith("/"):
+        return Path(url)
+    else:
+        return get_ros_home() / url
+
+
 def service(srv_type,
-            srv_name: str,
+            srv_name: str = "",
             *,
             qos_profile: QoSProfile = qos_profile_services_default,
             callback_group: Optional[CallbackGroup] = None):
     def wrapper(func):
+        nonlocal srv_name
+        if srv_name == "":
+            srv_name = func.__name__
         func.service_args = {"srv_type": srv_type,
                              "srv_name": srv_name,
                              "qos_profile": qos_profile,
@@ -35,14 +58,17 @@ def service(srv_type,
     return wrapper
 
 def subscription(msg_type,
-                 topic: str,
-                 qos_profile: QoSProfile,
+                 topic: str = "",
+                 qos_profile: Union[QoSProfile, int] = 10,
                  *,
                  callback_group: Optional[CallbackGroup] = None,
                  event_callbacks: Optional[SubscriptionEventCallbacks] = None,
                  qos_overriding_options: Optional[QoSOverridingOptions] = None,
                  raw=False):
-    def wrapper(func):
+    def wrapper(func: Callable):
+        nonlocal topic
+        if topic == "":
+            topic = func.__name__
         func.subscription_args = {"msg_type": msg_type,
                              "topic": topic,
                              "qos_profile": qos_profile,
@@ -50,6 +76,15 @@ def subscription(msg_type,
                              "event_callbacks": event_callbacks,
                              "qos_overriding_options": qos_overriding_options,
                              "raw": raw}
+        return func
+    return wrapper
+
+def action(action_type, action_name: str = ""):
+    def wrapper(func: Callable):
+        nonlocal action_name
+        if action_name == "":
+            action_name = func.__name__
+        func.action_args = {"action_type": action_type, "action_name": action_name}
         return func
     return wrapper
 
@@ -80,7 +115,10 @@ class Node(rclpy.node.Node):
                 self._dynamic_params.append(var)
                 desc.read_only = False
             self.declare_parameter(var, default, descriptor=desc)
-            setattr(self, var, self.get_parameter(var).value)
+            if tp==Path:
+                setattr(self, var, get_url_from_str(self.get_parameter(var).value))
+            else:
+                setattr(self, var, self.get_parameter(var).value)
         self.add_on_set_parameters_callback(self._on_param_change)
 
         # create service and subscriptions
@@ -88,11 +126,14 @@ class Node(rclpy.node.Node):
             if var.startswith("__"): # skip dunder methods
                 continue
             if hasattr(val,"service_args"):
-                setattr(self, var+"_service", self.create_service(callback=getattr(self, var),
+                setattr(self, var+"_service", self.create_service(callback=val,
                                                                   **val.service_args))
             if hasattr(val, "subscription_args"):
-                setattr(self, var+"_sub", self.create_subscription(callback=getattr(self, var),
+                setattr(self, var+"_sub", self.create_subscription(callback=val,
                                                                    **val.subscription_args))
+            if hasattr(val, "action_args"):
+                setattr(self, var + "_action_server", ActionServer(self, **val.action_args,
+                                                                   callback=val))
         self._running = True
         signal.signal(signal.SIGINT, self._sig_handler)
         signal.signal(signal.SIGTERM, self._sig_handler)
@@ -135,18 +176,19 @@ class Node(rclpy.node.Node):
             self.destroy_node()
             rclpy.shutdown()
 
-    async def run_async(self):
+    async def _run_async(self):
         try:
             while self._running and rclpy.ok():
                 rclpy.spin_once(self, timeout_sec=0.01)
                 await asyncio.sleep(0.01)
                 await self.on_loop_async()
-        except Exception as e:
-            self.get_logger().error(f"Unhandled exception: {e}")
         finally:
             self.cleanup()
             self.destroy_node()
             rclpy.shutdown()
+
+    def run_async(self):
+        asyncio.run(self._run_async())
 
     def cleanup(self):
         """

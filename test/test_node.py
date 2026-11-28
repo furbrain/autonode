@@ -9,16 +9,18 @@ class Test_Node(Node):
     alpha: int = Parameter(default=123, description="A described parameter")
     beta: str = DynamicParameter(default="hi", description="a dynamic parameter")
 
-    @subscription(ColorRGBA,"color",10)
+    @subscription(ColorRGBA)
     def color(self, msg: ColorRGBA):
         print(f"Color: {msg}, {self.beta}")
 
-    @service(SetBool, "booly")
+    @service(SetBool)
     def boolo(self, req: SetBool.Request, rsp: SetBool.Response):
         print(f"boolo: {req}")
+        print(dir(self))
         rsp.success = True
         rsp.message = "sorted"
         return rsp
+
 
 def main(args=None):
     rclpy.init(args=args)
